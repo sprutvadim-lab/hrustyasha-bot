@@ -1,6 +1,8 @@
 import {
   ADMIN_CHAT_ID,
   ADMIN_TG_URL,
+  CITY_DELIVERY_PRICE,
+  FORMATS,
   FREE_DELIVERY_FROM,
   ORDER_STEPS,
   PROMO_CODES,
@@ -13,6 +15,8 @@ import {
 } from "../services/sessionStore.js";
 import { escapeHtml, sendMessage } from "../services/telegram.js";
 import { askDeliveryType } from "./callback_query.js";
+
+const DELIVERY_RND_RULE = `Бесплатная доставка по Ростову от ${FREE_DELIVERY_FROM.toLocaleString("ru-RU")} ₽ (до этой суммы — ${CITY_DELIVERY_PRICE} ₽)`;
 
 function formatMoscowDateTime(date = new Date()) {
   const parts = new Intl.DateTimeFormat("sv-SE", {
@@ -33,12 +37,43 @@ function formatTgUser(from) {
   return `ID ${from.id}`;
 }
 
-async function handleStart(chatId, userId) {
+function resolveStartFormat(rawParam) {
+  const cleaned = String(rawParam || "").trim().replace(/^fmt_/i, "");
+  if (Object.prototype.hasOwnProperty.call(FORMATS, cleaned)) {
+    return FORMATS[cleaned];
+  }
+  return null;
+}
+
+async function handleStart(chatId, userId, startParam = "") {
   await clearSession(chatId, userId);
+
+  const selectedFormat = resolveStartFormat(startParam);
+  if (selectedFormat) {
+    const { setSession } = await import("../services/sessionStore.js");
+    await setSession(chatId, userId, {
+      step: ORDER_STEPS.WAITING_QTY,
+      data: {
+        fmtTitle: selectedFormat.title,
+        unitPrice: selectedFormat.price,
+      },
+    });
+
+    await sendMessage(
+      chatId,
+      "Привет! Это бот бренда <b>«Хрустяша»</b> 🐾\n\n" +
+        `Вы уже выбрали формат: <b>${escapeHtml(selectedFormat.title)}</b> — <b>${selectedFormat.price} ₽</b> за шт.\n` +
+        `${escapeHtml(DELIVERY_RND_RULE)}.\n\n` +
+        "Сколько упаковок хотите заказать? Введите число от 1 до 100:"
+    );
+    return;
+  }
+
   const text =
     "Привет! Это бот бренда <b>«Хрустяша»</b> 🐾\n\n" +
     "Настоящая польза в каждом кусочке: 100% натуральное сушёное лёгкое говяжье " +
-    "для собак. Бережная сушка, честный состав, без соли, сахара и консервантов.\n\n" +
+    "для собак. Бережная сушка, честный состав, без соли, сахара и консервантов.\n" +
+    `${escapeHtml(DELIVERY_RND_RULE)}.\n\n` +
     "Выберите, с чего начнём:";
 
   await sendMessage(chatId, text, { replyMarkup: mainMenuKb() });
@@ -66,16 +101,15 @@ async function handleWaitingQty(message, session) {
   const subtotal = qty * unitPrice;
 
   await updateSessionData(chatId, userId, { qty, subtotal });
-  await updateSessionData(chatId, userId, {});
   const updated = await getSession(chatId, userId);
   await sendMessage(
     chatId,
-    `Сумма за товар: <b>${subtotal} ₽</b> (${qty} шт. × ${unitPrice} ₽).\n\n` +
+    `Сумма за товар: <b>${subtotal} ₽</b> (${qty} шт. × ${unitPrice} ₽).\n` +
+      `${escapeHtml(DELIVERY_RND_RULE)}.\n\n` +
       "Если у вас есть промокод — напишите его сейчас. Либо нажмите кнопку ниже:",
     { replyMarkup: promoKb() }
   );
 
-  // Переводим состояние на ожидание промокода
   const { setSession } = await import("../services/sessionStore.js");
   await setSession(chatId, userId, {
     step: ORDER_STEPS.WAITING_PROMO,
@@ -214,7 +248,8 @@ export async function handleMessage(message) {
   if (!chatId) return;
 
   if (text === "/start" || text.startsWith("/start ")) {
-    await handleStart(chatId, userId);
+    const startParam = text.replace(/^\/start\s*/i, "").trim();
+    await handleStart(chatId, userId, startParam);
     return;
   }
 
