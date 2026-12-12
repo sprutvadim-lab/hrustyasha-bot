@@ -26,7 +26,7 @@ export function formatsKb() {
   return {
     inline_keyboard: [
       [{ text: "МИНИ (100 г) — 249 ₽", callback_data: "fmt_100g" }],
-      [{ text: "СТАНДАРТ (300 г) — 749 ₽ · Хит", callback_data: "fmt_300g" }],
+      [{ text: "СТАНДАРТ (300 г) — 690 ₽ · Хит", callback_data: "fmt_300g" }],
       [{ text: "СЕМЕЙНЫЙ (500 г) — 1190 ₽", callback_data: "fmt_500g" }],
       [{ text: "ПРОФИ (1000 г) — 1990 ₽", callback_data: "fmt_1000g" }],
       [{ text: "⬅️ В главное меню", callback_data: "back_main" }],
