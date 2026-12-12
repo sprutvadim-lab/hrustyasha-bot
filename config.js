@@ -13,6 +13,7 @@ export const PROMO_CODES = {
 export const VK_URL = "https://vk.ru/xpycm_rnd";
 export const TELEGRAM_URL = "https://t.me/xpycm_rnd";
 export const ADMIN_TG_URL = "https://t.me/xpycm_rnd";
+export const MAX_URL = process.env.MAX_URL || "https://t.me/xpycm_rnd";
 export const EMAIL = "xpycm_rnd@mail.ru";
 
 export const REQUISITES_TEXT =
