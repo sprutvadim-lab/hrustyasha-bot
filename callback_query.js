@@ -1,6 +1,5 @@
 import {
   ADMIN_TG_URL,
-  CITY_DELIVERY_PRICE,
   EMAIL,
   FORMATS,
   FREE_DELIVERY_FROM,
@@ -27,12 +26,20 @@ import {
   escapeHtml,
   sendMessage,
 } from "../services/telegram.js";
+import { handleCartCallback } from "./message.js";
+
+const FREE_DELIVERY_THRESHOLD = Math.max(2500, Number(FREE_DELIVERY_FROM || 0));
 
 export async function askDeliveryType(chatId, discountedSubtotal) {
+  const freeNote =
+    discountedSubtotal >= FREE_DELIVERY_THRESHOLD
+      ? `✅ Ваш заказ от <b>${FREE_DELIVERY_THRESHOLD.toLocaleString("ru-RU")} ₽</b> — доставка бесплатная.`
+      : `Стоимость доставки рассчитывается индивидуально (бесплатно при заказе от <b>${FREE_DELIVERY_THRESHOLD.toLocaleString("ru-RU")} ₽</b>).`;
+
   await sendMessage(
     chatId,
-    `Сумма за товар к расчёту доставки: <b>${discountedSubtotal} ₽</b>.\n` +
-      `Напоминание: доставка по городу бесплатна от <b>${FREE_DELIVERY_FROM} ₽</b>.\n\n` +
+    `Сумма за товар: <b>${discountedSubtotal} ₽</b>.\n` +
+      `${freeNote}\n\n` +
       "Выберите способ доставки:",
     { replyMarkup: deliveryTypeKb() }
   );
@@ -79,10 +86,10 @@ export async function handleCallbackQuery(callbackQuery) {
   if (data === "menu_delivery") {
     const text =
       "<b>Доставка и оплата</b>\n\n" +
-      `• <b>По городу:</b> курьером до двери (1–2 дня). Стоимость — ${CITY_DELIVERY_PRICE} ₽. ` +
-      `Бесплатно при заказе от ${FREE_DELIVERY_FROM} ₽.\n` +
-      "• <b>По России:</b> Почта России или СДЭК (2–7 дней). Стоимость рассчитывается по тарифам перевозчика.\n" +
-      "• <b>Оплата:</b> при получении (наличными или картой) либо по безопасной ссылке.";
+      "• <b>Стоимость доставки:</b> рассчитывается индивидуально в зависимости от города и способа получения.\n" +
+      `• <b>Бесплатная доставка:</b> при заказе от <b>${FREE_DELIVERY_THRESHOLD.toLocaleString("ru-RU")} ₽</b>.\n` +
+      "• <b>Способы получения:</b> по городу, СДЭК, Почта России или самовывоз по договорённости.\n" +
+      "• <b>Оплата:</b> при получении или по безопасной ссылке после подтверждения заказа.";
 
     await editMessageText(chatId, messageId, text, { replyMarkup: backMainKb() });
     await answerCallbackQuery(id);
@@ -145,9 +152,19 @@ export async function handleCallbackQuery(callbackQuery) {
       return;
     }
 
+    const session = await getSession(chatId, userId);
     await setSession(chatId, userId, {
       step: ORDER_STEPS.WAITING_QTY,
-      data: { fmtTitle: item.title, unitPrice: item.price },
+      data: {
+        items: Array.isArray(session.data?.items) ? session.data.items : [],
+        pendingFormat: {
+          key: fmtKey,
+          title: item.title,
+          unitPrice: item.price,
+        },
+        fmtTitle: item.title,
+        unitPrice: item.price,
+      },
     });
 
     await editMessageText(
@@ -155,8 +172,14 @@ export async function handleCallbackQuery(callbackQuery) {
       messageId,
       `Вы выбрали: <b>${escapeHtml(item.title)}</b> (${item.price} ₽)\n` +
         `${escapeHtml(item.desc)}\n\n` +
-        "Сколько упаковок хотите заказать? Напишите число (например: <code>1</code> или <code>2</code>)."
+        "Сколько упаковок этого формата хотите добавить? Напишите число (например: <code>1</code> или <code>2</code>)."
     );
+    await answerCallbackQuery(id);
+    return;
+  }
+
+  const handledCart = await handleCartCallback(callbackQuery);
+  if (handledCart) {
     await answerCallbackQuery(id);
     return;
   }
@@ -180,22 +203,25 @@ export async function handleCallbackQuery(callbackQuery) {
   }
 
   if (session.step === ORDER_STEPS.WAITING_DELIVERY_TYPE && data.startsWith("del_")) {
-    const discounted = Number(session.data.discountedSubtotal ?? session.data.subtotal ?? 0);
+    const discounted = Number(
+      session.data.discountedSubtotal ?? session.data.subtotal ?? 0
+    );
     let deliveryType = "Почта России";
     let deliveryRub = 0;
-    let deliveryNote = "Доставка Почтой России: рассчитывается по тарифам перевозчика.";
+    let deliveryNote =
+      "Доставка Почтой России: стоимость рассчитывается индивидуально.";
 
     if (data === "del_city") {
-      deliveryType = "Курьер по городу";
-      deliveryRub = discounted >= FREE_DELIVERY_FROM ? 0 : CITY_DELIVERY_PRICE;
+      deliveryType = "Курьер / доставка по городу";
+      deliveryRub = 0;
       deliveryNote =
-        deliveryRub === 0
-          ? `Доставка по городу: <b>бесплатно</b> (заказ от ${FREE_DELIVERY_FROM} ₽).`
-          : `Доставка по городу: <b>${deliveryRub} ₽</b>.`;
+        discounted >= FREE_DELIVERY_THRESHOLD
+          ? `Доставка по городу: <b>бесплатно</b> (заказ от ${FREE_DELIVERY_THRESHOLD.toLocaleString("ru-RU")} ₽).`
+          : "Доставка по городу: <b>стоимость рассчитывается индивидуально</b> (бесплатно от 2 500 ₽).";
     } else if (data === "del_cdek") {
       deliveryType = "СДЭК";
       deliveryRub = 0;
-      deliveryNote = "Доставка СДЭК: рассчитывается по тарифам перевозчика.";
+      deliveryNote = "Доставка СДЭК: стоимость рассчитывается индивидуально.";
     }
 
     const totalRub = discounted + deliveryRub;
@@ -209,12 +235,16 @@ export async function handleCallbackQuery(callbackQuery) {
       },
     });
 
-    const tariffSuffix = data === "del_city" ? "" : " + тариф доставки";
+    const deliverySuffix =
+      deliveryRub === 0 && discounted >= FREE_DELIVERY_THRESHOLD
+        ? " (доставка бесплатно)"
+        : " + расчёт доставки";
+
     await editMessageText(
       chatId,
       messageId,
       `${deliveryNote}\n` +
-        `Предварительный итог: <b>${totalRub} ₽</b>${tariffSuffix}\n\n` +
+        `Сумма заказа: <b>${totalRub} ₽</b>${deliverySuffix}\n\n` +
         "Напишите город, улицу/адрес или номер пункта выдачи (ПВЗ):"
     );
     await answerCallbackQuery(id);
