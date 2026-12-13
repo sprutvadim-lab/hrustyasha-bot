@@ -15,6 +15,11 @@ import {
 } from "../services/sessionStore.js";
 import { escapeHtml, sendMessage } from "../services/telegram.js";
 import { askDeliveryType } from "./callback_query.js";
+import {
+  clearAbandonedOrder,
+  scheduleRepeatOrderReminder,
+  touchAbandonedOrder,
+} from "./reminders.js";
 
 const FREE_DELIVERY_THRESHOLD = Math.max(2500, Number(FREE_DELIVERY_FROM || 0));
 
@@ -113,23 +118,27 @@ export async function sendCartStatus(chatId, items) {
 }
 
 async function handleStart(chatId, userId, startParam = "") {
+  await clearAbandonedOrder(chatId, userId);
   await clearSession(chatId, userId);
 
   const selectedFormat = resolveStartFormat(startParam);
   if (selectedFormat) {
-    await setSession(chatId, userId, {
-      step: ORDER_STEPS.WAITING_QTY,
-      data: {
-        items: [],
-        pendingFormat: {
-          key: selectedFormat.key,
-          title: selectedFormat.title,
-          unitPrice: selectedFormat.price,
-        },
-        fmtTitle: selectedFormat.title,
+    const startData = {
+      items: [],
+      pendingFormat: {
+        key: selectedFormat.key,
+        title: selectedFormat.title,
         unitPrice: selectedFormat.price,
       },
+      fmtTitle: selectedFormat.title,
+      unitPrice: selectedFormat.price,
+    };
+
+    await setSession(chatId, userId, {
+      step: ORDER_STEPS.WAITING_QTY,
+      data: startData,
     });
+    await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, startData);
 
     await sendMessage(
       chatId,
@@ -199,14 +208,16 @@ async function handleWaitingQty(message, session) {
 
   const subtotal = calculateSubtotal(existingItems);
   const fmtTitleSummary = formatItemsSummary(existingItems);
-
-  await updateSessionData(chatId, userId, {
+  const updatedData = {
     items: existingItems,
     pendingFormat: null,
     qty: existingItems.reduce((acc, i) => acc + i.qty, 0),
     subtotal,
     fmtTitle: fmtTitleSummary,
-  });
+  };
+
+  await updateSessionData(chatId, userId, updatedData);
+  await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, updatedData);
 
   await sendCartStatus(chatId, existingItems);
 }
@@ -234,6 +245,7 @@ export async function proceedToPromoStep(chatId, userId, sessionData) {
     step: ORDER_STEPS.WAITING_PROMO,
     data: nextData,
   });
+  await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_PROMO, nextData);
 
   await sendMessage(
     chatId,
@@ -266,6 +278,12 @@ async function handleWaitingPromo(message, session) {
       step: ORDER_STEPS.WAITING_DELIVERY_TYPE,
       data: nextData,
     });
+    await touchAbandonedOrder(
+      chatId,
+      userId,
+      ORDER_STEPS.WAITING_DELIVERY_TYPE,
+      nextData
+    );
 
     await sendMessage(
       chatId,
@@ -274,6 +292,12 @@ async function handleWaitingPromo(message, session) {
     );
     await askDeliveryType(chatId, discountedSubtotal);
   } else {
+    await touchAbandonedOrder(
+      chatId,
+      userId,
+      ORDER_STEPS.WAITING_PROMO,
+      session.data
+    );
     await sendMessage(
       chatId,
       "Такого промокода нет. Проверьте написание или нажмите «Продолжить без промокода»:",
@@ -292,10 +316,12 @@ async function handleWaitingDeliveryDetails(message, session) {
     return;
   }
 
+  const nextData = { ...session.data, deliveryDetails: details };
   await setSession(chatId, userId, {
     step: ORDER_STEPS.WAITING_CONTACT,
-    data: { ...session.data, deliveryDetails: details },
+    data: nextData,
   });
+  await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_CONTACT, nextData);
 
   await sendMessage(
     chatId,
@@ -315,6 +341,7 @@ async function handleWaitingContact(message, session) {
 
   const data = session.data || {};
   await clearSession(chatId, userId);
+  await clearAbandonedOrder(chatId, userId);
 
   const createdAt = formatMoscowDateTime(new Date());
   const tgUser = formatTgUser(message.from);
@@ -337,6 +364,8 @@ async function handleWaitingContact(message, session) {
     deliveryRub === 0 && subtotal >= FREE_DELIVERY_THRESHOLD
       ? " (доставка бесплатно)"
       : " (стоимость доставки рассчитывается индивидуально)";
+
+  await scheduleRepeatOrderReminder(chatId, userId, { fmtTitle });
 
   const orderSummary =
     "<b>Новая заявка с бота «Хрустяша»</b>\n\n" +
@@ -379,6 +408,12 @@ export async function handleCartCallback(callbackQuery) {
   const session = await getSession(chatId, userId);
 
   if (data === "cart_add_more") {
+    await touchAbandonedOrder(
+      chatId,
+      userId,
+      ORDER_STEPS.WAITING_QTY,
+      session.data || {}
+    );
     await sendMessage(
       chatId,
       "Выберите формат, который хотите добавить к заказу:",
@@ -392,17 +427,20 @@ export async function handleCartCallback(callbackQuery) {
     const fmt = FORMATS[fmtKey];
     if (!fmt) return true;
 
+    const nextData = {
+      ...(session.data || {}),
+      pendingFormat: {
+        key: fmtKey,
+        title: fmt.title,
+        unitPrice: fmt.price,
+      },
+    };
+
     await setSession(chatId, userId, {
       step: ORDER_STEPS.WAITING_QTY,
-      data: {
-        ...(session.data || {}),
-        pendingFormat: {
-          key: fmtKey,
-          title: fmt.title,
-          unitPrice: fmt.price,
-        },
-      },
+      data: nextData,
     });
+    await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, nextData);
 
     await sendMessage(
       chatId,

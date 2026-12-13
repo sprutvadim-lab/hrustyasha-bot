@@ -217,7 +217,7 @@ export async function handleCallbackQuery(callbackQuery) {
       deliveryNote =
         discounted >= FREE_DELIVERY_THRESHOLD
           ? `Доставка по городу: <b>бесплатно</b> (заказ от ${FREE_DELIVERY_THRESHOLD.toLocaleString("ru-RU")} ₽).`
-          : "Доставка по городу: <b>стоимость рассчитывается индивидуально</b> (бесплатно от 2 500 ₽).";
+          : "Доставка по городу Ростову-на-Дону: <b>стоимость рассчитывается индивидуально</b> (бесплатно от 2 500 ₽).";
     } else if (data === "del_cdek") {
       deliveryType = "СДЭК";
       deliveryRub = 0;
