@@ -27,6 +27,10 @@ import {
   escapeHtml,
   sendMessage,
 } from "../services/telegram.js";
+import {
+  clearAbandonedOrder,
+  touchAbandonedOrder,
+} from "./reminders.js";
 
 const FREE_DELIVERY_THRESHOLD = Math.max(2500, Number(FREE_DELIVERY_FROM || 0));
 
@@ -60,6 +64,7 @@ export async function handleCallbackQuery(callbackQuery) {
 
   if (data === "back_main") {
     await clearSession(chatId, userId);
+    await clearAbandonedOrder(chatId, userId);
     await editMessageText(
       chatId,
       messageId,
@@ -157,19 +162,22 @@ export async function handleCallbackQuery(callbackQuery) {
       ? currentSession.data.items
       : [];
 
-    await setSession(chatId, userId, {
-      step: ORDER_STEPS.WAITING_QTY,
-      data: {
-        items: existingItems,
-        pendingFormat: {
-          key: fmtKey,
-          title: item.title,
-          unitPrice: item.price,
-        },
-        fmtTitle: item.title,
+    const nextData = {
+      items: existingItems,
+      pendingFormat: {
+        key: fmtKey,
+        title: item.title,
         unitPrice: item.price,
       },
+      fmtTitle: item.title,
+      unitPrice: item.price,
+    };
+
+    await setSession(chatId, userId, {
+      step: ORDER_STEPS.WAITING_QTY,
+      data: nextData,
     });
+    await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, nextData);
 
     await editMessageText(
       chatId,
@@ -186,15 +194,22 @@ export async function handleCallbackQuery(callbackQuery) {
 
   if (session.step === ORDER_STEPS.WAITING_PROMO && data === "promo_skip") {
     const subtotal = Number(session.data?.subtotal || 0);
+    const nextData = {
+      ...(session.data || {}),
+      promoCode: "",
+      discountRub: 0,
+      discountedSubtotal: subtotal,
+    };
     await setSession(chatId, userId, {
       step: ORDER_STEPS.WAITING_DELIVERY_TYPE,
-      data: {
-        ...(session.data || {}),
-        promoCode: "",
-        discountRub: 0,
-        discountedSubtotal: subtotal,
-      },
+      data: nextData,
     });
+    await touchAbandonedOrder(
+      chatId,
+      userId,
+      ORDER_STEPS.WAITING_DELIVERY_TYPE,
+      nextData
+    );
     await answerCallbackQuery(id);
     await askDeliveryType(chatId, subtotal);
     return;
@@ -223,15 +238,22 @@ export async function handleCallbackQuery(callbackQuery) {
     }
 
     const totalRub = discounted + deliveryRub;
+    const nextData = {
+      ...sessionData,
+      deliveryType,
+      deliveryRub,
+      totalRub,
+    };
     await setSession(chatId, userId, {
       step: ORDER_STEPS.WAITING_DELIVERY_DETAILS,
-      data: {
-        ...sessionData,
-        deliveryType,
-        deliveryRub,
-        totalRub,
-      },
+      data: nextData,
     });
+    await touchAbandonedOrder(
+      chatId,
+      userId,
+      ORDER_STEPS.WAITING_DELIVERY_DETAILS,
+      nextData
+    );
 
     const tariffSuffix = data === "del_city" ? "" : " + тариф доставки";
     await editMessageText(
