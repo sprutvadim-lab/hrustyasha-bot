@@ -260,7 +260,7 @@ async function handleWaitingPromo(message, session) {
   const chatId = message.chat.id;
   const userId = message.from?.id;
   const code = (message.text || "").trim().toUpperCase();
-  const subtotal = Number(session.data.subtotal || 0);
+  const subtotal = Number(session.data?.subtotal || 0);
 
   if (Object.prototype.hasOwnProperty.call(PROMO_CODES, code)) {
     const pct = PROMO_CODES[code];
@@ -296,7 +296,7 @@ async function handleWaitingPromo(message, session) {
       chatId,
       userId,
       ORDER_STEPS.WAITING_PROMO,
-      session.data
+      session.data || {}
     );
     await sendMessage(
       chatId,
@@ -316,7 +316,7 @@ async function handleWaitingDeliveryDetails(message, session) {
     return;
   }
 
-  const nextData = { ...session.data, deliveryDetails: details };
+  const nextData = { ...(session.data || {}), deliveryDetails: details };
   await setSession(chatId, userId, {
     step: ORDER_STEPS.WAITING_CONTACT,
     data: nextData,
