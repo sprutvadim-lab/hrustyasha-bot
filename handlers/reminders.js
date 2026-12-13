@@ -6,8 +6,8 @@ import {
 } from "../services/sessionStore.js";
 import { escapeHtml, sendMessage } from "../services/telegram.js";
 
-const ABANDONED_DELAY_MS = 2 * 60 * 60 * 1000; // 2 часа
-const REPEAT_ORDER_DELAY_MS = 30 * 24 * 60 * 60 * 1000; // 30 дней
+const ABANDONED_DELAY_MS = 10 * 1000; // 2 часа
+const REPEAT_ORDER_DELAY_MS = 60 * 1000; // 30 дней
 
 export async function touchAbandonedOrder(chatId, userId, step, data = {}) {
   if (!chatId) return;
