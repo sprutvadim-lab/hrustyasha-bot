@@ -27,6 +27,7 @@ import {
   escapeHtml,
   sendMessage,
 } from "../services/telegram.js";
+import { handleCartCallback } from "./message.js";
 import {
   clearAbandonedOrder,
   touchAbandonedOrder,
@@ -267,5 +268,9 @@ export async function handleCallbackQuery(callbackQuery) {
     return;
   }
 
+  const handledByCart = await handleCartCallback(callbackQuery);
   await answerCallbackQuery(id);
+  if (handledByCart) {
+    return;
+  }
 }
