@@ -6,8 +6,8 @@ import {
 } from "../services/sessionStore.js";
 import { escapeHtml, sendMessage } from "../services/telegram.js";
 
-const ABANDONED_DELAY_MS = 10 * 1000; // Напомнить о прерванном заказе через 2 часа
-const REPEAT_ORDER_DELAY_MS = 60 * 1000; // Напомнить о повторе через 30 дней
+const ABANDONED_DELAY_MS = 2 * 60 * 60 * 1000; // 2 часа
+const REPEAT_ORDER_DELAY_MS = 30 * 24 * 60 * 60 * 1000; // 30 дней
 
 export async function touchAbandonedOrder(chatId, userId, step, data = {}) {
   if (!chatId) return;
@@ -56,6 +56,8 @@ export async function runDueReminders() {
   const records = await listReminderRecords();
 
   for (const rec of records) {
+    if (!rec || !rec.chatId) continue;
+
     // 1. Напоминание о незавершённом заказе (один раз через 2 часа)
     if (
       rec.activeStep &&
@@ -80,7 +82,7 @@ export async function runDueReminders() {
       }
     }
 
-    // 2. Деликатное напоминание через месяц после заказа
+    // 2. Деликатное напоминание через 30 дней после заказа
     if (rec.repeatDueAt && !rec.repeatSent && now >= rec.repeatDueAt) {
       try {
         await sendMessage(
