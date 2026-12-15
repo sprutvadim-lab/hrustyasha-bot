@@ -10,14 +10,18 @@ import {
   VK_URL,
 } from "../config.js";
 import {
+  adminOrderStatusKb,
   backMainKb,
   contactsKb,
   deliveryTypeKb,
   formatsKb,
   mainMenuKb,
+  qtyQuickKb,
+  savedProfileKb,
 } from "../keyboards.js";
 import {
   clearSession,
+  getCustomerProfile,
   getSession,
   setSession,
 } from "../services/sessionStore.js";
@@ -27,7 +31,12 @@ import {
   escapeHtml,
   sendMessage,
 } from "../services/telegram.js";
-import { handleCartCallback } from "./message.js";
+import {
+  addFormatQuantityToSession,
+  finalizeAndSubmitOrder,
+  handleCartCallback,
+  sendOrderPreviewCard,
+} from "./message.js";
 import {
   clearAbandonedOrder,
   touchAbandonedOrder,
@@ -35,7 +44,7 @@ import {
 
 const FREE_DELIVERY_THRESHOLD = Math.max(2500, Number(FREE_DELIVERY_FROM || 0));
 
-function calcCityDeliveryRub(discountedSubtotalRub) {
+export function calcCityDeliveryRub(discountedSubtotalRub) {
   const subtotal = Number(discountedSubtotalRub) || 0;
   return subtotal >= FREE_DELIVERY_THRESHOLD ? 0 : Number(CITY_DELIVERY_PRICE || 0);
 }
@@ -50,6 +59,29 @@ export async function askDeliveryType(chatId, discountedSubtotal) {
   );
 }
 
+function getDeliveryPromptText(deliveryCode) {
+  if (deliveryCode === "del_city") {
+    return (
+      "Укажите <b>район, улицу/дом и удобный интервал времени</b> для курьера по городу:\n" +
+      "<i>Например: Центр, ул. Садовая 15, кв. 4, сегодня с 18:00 до 21:00</i>"
+    );
+  }
+  if (deliveryCode === "del_cdek") {
+    return (
+      "Для отправки <b>СДЭК</b> укажите одним сообщением:\n" +
+      "• <b>Город и адрес / номер ПВЗ СДЭК</b>\n" +
+      "• <b>ФИО получателя</b> (полностью)\n" +
+      "• <b>Номер телефона</b> для СДЭК"
+    );
+  }
+  return (
+    "Для отправки <b>Почтой России</b> укажите одним сообщением:\n" +
+    "• <b>Индекс, город и полный адрес</b>\n" +
+    "• <b>ФИО получателя</b> (полностью)\n" +
+    "• <b>Номер телефона</b>"
+  );
+}
+
 export async function handleCallbackQuery(callbackQuery) {
   const id = callbackQuery.id;
   const data = callbackQuery.data || "";
@@ -60,6 +92,37 @@ export async function handleCallbackQuery(callbackQuery) {
 
   if (!chatId || !messageId) {
     await answerCallbackQuery(id);
+    return;
+  }
+
+  // Статусы заказов в админ-чате
+  if (data.startsWith("adm_status_")) {
+    const statusKey = data.replace("adm_status_", "");
+    const statusMap = {
+      work: "🛠 Взято в работу",
+      sent: "📦 Отправлено клиенту",
+      done: "✅ Заказ закрыт",
+    };
+    const label = statusMap[statusKey];
+    if (!label) {
+      await answerCallbackQuery(id);
+      return;
+    }
+
+    const managerName = callbackQuery.from?.username
+      ? `@${callbackQuery.from.username}`
+      : callbackQuery.from?.first_name || "Менеджер";
+
+    const originalText = msg.text || "";
+    const cleanedLines = originalText
+      .split("\n")
+      .filter((line) => !line.startsWith("📌 Статус:"));
+    const updatedText = `${escapeHtml(cleanedLines.join("\n"))}\n\n<b>📌 Статус: ${escapeHtml(label)}</b> (${escapeHtml(managerName)})`;
+
+    await editMessageText(chatId, messageId, updatedText, {
+      replyMarkup: adminOrderStatusKb(statusKey),
+    });
+    await answerCallbackQuery(id, { text: `Статус: ${label}` });
     return;
   }
 
@@ -185,13 +248,24 @@ export async function handleCallbackQuery(callbackQuery) {
       messageId,
       `Вы выбрали: <b>${escapeHtml(item.title)}</b> (${item.price} ₽)\n` +
         `${escapeHtml(item.desc)}\n\n` +
-        "Сколько упаковок хотите заказать? Напишите число (например: <code>1</code> или <code>2</code>)."
+        "Выберите количество ниже или напишите своё число (от 1 до 100):",
+      { replyMarkup: qtyQuickKb() }
     );
     await answerCallbackQuery(id);
     return;
   }
 
   const session = await getSession(chatId, userId);
+
+  // Быстрый выбор количества кнопками 1 / 2 / 3 / 5 шт.
+  if (session.step === ORDER_STEPS.WAITING_QTY && data.startsWith("qty_")) {
+    const qty = Number(data.replace("qty_", ""));
+    if (qty >= 1 && qty <= 100) {
+      await answerCallbackQuery(id);
+      await addFormatQuantityToSession(chatId, userId, session, qty);
+      return;
+    }
+  }
 
   if (session.step === ORDER_STEPS.WAITING_PROMO && data === "promo_skip") {
     const subtotal = Number(session.data?.subtotal || 0);
@@ -231,7 +305,7 @@ export async function handleCallbackQuery(callbackQuery) {
       deliveryNote =
         deliveryRub === 0
           ? `Доставка по городу: <b>бесплатно</b> (заказ от ${FREE_DELIVERY_THRESHOLD.toLocaleString("ru-RU")} ₽).`
-          : `Доставка по городу: <b>${deliveryRub} ₽</b>.`;
+          : `Доставка по городу: <b>${deliveryRub} ₽</b> (бесплатно от ${FREE_DELIVERY_THRESHOLD.toLocaleString("ru-RU")} ₽).`;
     } else if (data === "del_cdek") {
       deliveryType = "СДЭК";
       deliveryRub = 0;
@@ -241,6 +315,7 @@ export async function handleCallbackQuery(callbackQuery) {
     const totalRub = discounted + deliveryRub;
     const nextData = {
       ...sessionData,
+      deliveryCode: data,
       deliveryType,
       deliveryRub,
       totalRub,
@@ -256,15 +331,95 @@ export async function handleCallbackQuery(callbackQuery) {
       nextData
     );
 
+    const savedProfile = await getCustomerProfile(userId);
+    const hasSaved =
+      savedProfile && savedProfile.deliveryDetails && savedProfile.contact;
+    const savedHint = hasSaved
+      ? `\n\n<i>У вас сохранены прошлые данные (${escapeHtml(savedProfile.deliveryType)}: ${escapeHtml(savedProfile.deliveryDetails)}, ${escapeHtml(savedProfile.contact)}). Можно подставить их одной кнопкой ниже.</i>`
+      : "";
+
     const tariffSuffix = data === "del_city" ? "" : " + тариф доставки";
     await editMessageText(
       chatId,
       messageId,
       `${deliveryNote}\n` +
         `Предварительный итог: <b>${totalRub} ₽</b>${tariffSuffix}\n\n` +
-        "Напишите город, улицу/адрес или номер пункта выдачи (ПВЗ):"
+        `${getDeliveryPromptText(data)}${savedHint}`,
+      hasSaved ? { replyMarkup: savedProfileKb() } : {}
     );
     await answerCallbackQuery(id);
+    return;
+  }
+
+  // Подстановка сохранённых данных прошлого клиента в 1 клик
+  if (data === "use_saved_profile") {
+    const savedProfile = await getCustomerProfile(userId);
+    if (!savedProfile || !savedProfile.deliveryDetails || !savedProfile.contact) {
+      await answerCallbackQuery(id, { text: "Сохранённые данные не найдены" });
+      return;
+    }
+
+    const sessionData = session.data || {};
+    const discounted = Number(
+      sessionData.discountedSubtotal ?? sessionData.subtotal ?? 0
+    );
+    const isCity = savedProfile.deliveryType === "Курьер по городу";
+    const deliveryRub = isCity ? calcCityDeliveryRub(discounted) : 0;
+    const totalRub = discounted + deliveryRub;
+
+    const nextData = {
+      ...sessionData,
+      deliveryType: savedProfile.deliveryType || sessionData.deliveryType || "Курьер по городу",
+      deliveryDetails: savedProfile.deliveryDetails,
+      contact: savedProfile.contact,
+      deliveryRub,
+      totalRub,
+    };
+
+    await setSession(chatId, userId, {
+      step: "WAITING_CONFIRM",
+      data: nextData,
+    });
+    await touchAbandonedOrder(chatId, userId, "WAITING_CONFIRM", nextData);
+    await answerCallbackQuery(id, { text: "Данные подставлены" });
+    await sendOrderPreviewCard(chatId, nextData);
+    return;
+  }
+
+  // Кнопки карточки подтверждения заказа
+  if (data === "order_confirm") {
+    await answerCallbackQuery(id);
+    await finalizeAndSubmitOrder(chatId, userId, callbackQuery.from, session.data || {});
+    return;
+  }
+
+  if (data === "order_edit_items") {
+    await clearSession(chatId, userId);
+    await answerCallbackQuery(id);
+    await editMessageText(
+      chatId,
+      messageId,
+      "<b>Выберите удобный формат:</b>\n\n" +
+        "• <b>МИНИ (100 г) — 249 ₽:</b> для мелких пород, как пробник или на прогулку.\n" +
+        "• <b>СТАНДАРТ (300 г) — 690 ₽:</b> основной ходовой формат.\n" +
+        "• <b>СЕМЕЙНЫЙ (500 г) — 1190 ₽:</b> выгодный формат для любимых хвостиков.\n" +
+        "• <b>ПРОФИ (1000 г) — 1990 ₽:</b> для питомников и дрессировочных площадок.",
+      { replyMarkup: formatsKb() }
+    );
+    return;
+  }
+
+  if (data === "order_edit_delivery") {
+    const sessionData = session.data || {};
+    const discounted = Number(
+      sessionData.discountedSubtotal ?? sessionData.subtotal ?? 0
+    );
+    await setSession(chatId, userId, {
+      step: ORDER_STEPS.WAITING_DELIVERY_TYPE,
+      data: sessionData,
+    });
+    await answerCallbackQuery(id);
+    await askDeliveryType(chatId, discounted);
     return;
   }
 
