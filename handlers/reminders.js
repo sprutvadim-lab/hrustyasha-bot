@@ -1,5 +1,4 @@
 import {
-  acquireActionLock,
   getReminderRecord,
   listReminderRecords,
   setReminderRecord,
@@ -77,13 +76,6 @@ export async function runDueReminders() {
       rec.lastActivityAt &&
       now - rec.lastActivityAt >= ABANDONED_DELAY_MS
     ) {
-      const lockKey = `rem_abandoned:${rec.chatId}:${rec.lastActivityAt}`;
-      const locked = await acquireActionLock(lockKey, 120);
-      if (!locked) continue;
-
-      const fresh = await getReminderRecord(rec.chatId, rec.userId);
-      if (!fresh || fresh.abandonedSent || !fresh.activeStep) continue;
-
       try {
         await sendMessage(
           rec.chatId,
@@ -92,7 +84,7 @@ export async function runDueReminders() {
           { replyMarkup: repeatOrderKeyboard() }
         );
         await setReminderRecord(rec.chatId, rec.userId, {
-          ...fresh,
+          ...rec,
           abandonedSent: true,
         });
         sentCount += 1;
@@ -103,22 +95,15 @@ export async function runDueReminders() {
 
     // 2. Деликатное напоминание через 30 дней после заказа
     if (rec.repeatDueAt && !rec.repeatSent && now >= rec.repeatDueAt) {
-      const lockKey = `rem_repeat:${rec.chatId}:${rec.repeatDueAt}`;
-      const locked = await acquireActionLock(lockKey, 120);
-      if (!locked) continue;
-
-      const fresh = await getReminderRecord(rec.chatId, rec.userId);
-      if (!fresh || fresh.repeatSent) continue;
-
       try {
         await sendMessage(
           rec.chatId,
           "Привет! Прошёл месяц с вашего заказа <b>«Хрустяша»</b> 🐾\n\n" +
-            `Как хвостику зашёл хруст? Если запасы (${escapeHtml(fresh.lastOrderSummary || "лакомств")}) подходят к концу — будем рады собрать новый заказ.`,
+            `Как хвостику зашёл хруст? Если запасы (${escapeHtml(rec.lastOrderSummary || "лакомств")}) подходят к концу — будем рады собрать новый заказ.`,
           { replyMarkup: repeatOrderKeyboard() }
         );
         await setReminderRecord(rec.chatId, rec.userId, {
-          ...fresh,
+          ...rec,
           repeatSent: true,
         });
         sentCount += 1;

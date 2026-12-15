@@ -1,6 +1,7 @@
 import {
   ADMIN_CHAT_ID,
   ADMIN_TG_URL,
+  FORMATS,
   FREE_DELIVERY_FROM,
   ORDER_STEPS,
   PROMO_CODES,
@@ -9,10 +10,20 @@ import { mainMenuKb, promoKb } from "../keyboards.js";
 import {
   clearSession,
   getSession,
+  setSession,
   updateSessionData,
 } from "../services/sessionStore.js";
 import { escapeHtml, sendMessage } from "../services/telegram.js";
 import { askDeliveryType } from "./callback_query.js";
+import {
+  clearAbandonedOrder,
+  scheduleRepeatOrderReminder,
+  touchAbandonedOrder,
+} from "./reminders.js";
+
+const FREE_DELIVERY_THRESHOLD = Math.max(2500, Number(FREE_DELIVERY_FROM || 0));
+
+const DELIVERY_INFO_TEXT = `Стоимость доставки рассчитывается индивидуально. При заказе от ${FREE_DELIVERY_THRESHOLD.toLocaleString("ru-RU")} ₽ — доставка бесплатная.`;
 
 function formatMoscowDateTime(date = new Date()) {
   const parts = new Intl.DateTimeFormat("sv-SE", {
@@ -33,12 +44,117 @@ function formatTgUser(from) {
   return `ID ${from.id}`;
 }
 
-async function handleStart(chatId, userId) {
+function resolveStartFormat(rawParam) {
+  const cleaned = String(rawParam || "").trim().replace(/^fmt_/i, "");
+  if (Object.prototype.hasOwnProperty.call(FORMATS, cleaned)) {
+    return { key: cleaned, ...FORMATS[cleaned] };
+  }
+  return null;
+}
+
+export function calculateSubtotal(items = []) {
+  return items.reduce(
+    (sum, item) => sum + Number(item.qty || 0) * Number(item.unitPrice || 0),
+    0
+  );
+}
+
+export function formatItemsSummary(items = []) {
+  if (!items.length) return "Не указано";
+  return items.map((item) => `${item.title} × ${item.qty} шт.`).join(", ");
+}
+
+function getUpsellHint(currentSubtotal) {
+  const diff = FREE_DELIVERY_THRESHOLD - currentSubtotal;
+  if (diff <= 0) {
+    return "✅ Вы уже набрали на <b>бесплатную доставку</b>!";
+  }
+
+  const sortedFormats = Object.values(FORMATS).sort((a, b) => a.price - b.price);
+  const recommended =
+    sortedFormats.find((f) => f.price >= diff) ||
+    sortedFormats[sortedFormats.length - 1];
+
+  return (
+    `💡 До бесплатной доставки не хватает <b>${diff} ₽</b>. ` +
+    `Добавьте <b>${escapeHtml(recommended.title)}</b> (${recommended.price} ₽) — и доставка станет бесплатной!`
+  );
+}
+
+function cartActionKeyboard() {
+  return {
+    inline_keyboard: [
+      [{ text: "➕ Добавить ещё формат", callback_data: "cart_add_more" }],
+      [{ text: "✅ Оформить заказ", callback_data: "cart_checkout" }],
+    ],
+  };
+}
+
+function formatPickerKeyboard() {
+  const rows = Object.entries(FORMATS).map(([key, fmt]) => [
+    {
+      text: `${fmt.title} — ${fmt.price} ₽`,
+      callback_data: `add_fmt_${key}`,
+    },
+  ]);
+  return { inline_keyboard: rows };
+}
+
+export async function sendCartStatus(chatId, items) {
+  const subtotal = calculateSubtotal(items);
+  const lines = items.map(
+    (item) =>
+      `• ${escapeHtml(item.title)} — ${item.qty} шт. × ${item.unitPrice} ₽ = <b>${item.qty * item.unitPrice} ₽</b>`
+  );
+
+  const text =
+    "<b>Ваш заказ:</b>\n" +
+    `${lines.join("\n")}\n\n` +
+    `Сумма за товар: <b>${subtotal} ₽</b>\n` +
+    `${getUpsellHint(subtotal)}\n\n` +
+    "Хотите добавить ещё формат (например, 300 г) или переходим к оформлению?";
+
+  await sendMessage(chatId, text, { replyMarkup: cartActionKeyboard() });
+}
+
+async function handleStart(chatId, userId, startParam = "") {
+  await clearAbandonedOrder(chatId, userId);
   await clearSession(chatId, userId);
+
+  const selectedFormat = resolveStartFormat(startParam);
+  if (selectedFormat) {
+    const startData = {
+      items: [],
+      pendingFormat: {
+        key: selectedFormat.key,
+        title: selectedFormat.title,
+        unitPrice: selectedFormat.price,
+      },
+      fmtTitle: selectedFormat.title,
+      unitPrice: selectedFormat.price,
+    };
+
+    await setSession(chatId, userId, {
+      step: ORDER_STEPS.WAITING_QTY,
+      data: startData,
+    });
+    await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, startData);
+
+    await sendMessage(
+      chatId,
+      "Привет! Это бот бренда <b>«Хрустяша»</b> 🐾\n\n" +
+        `Вы уже выбрали формат: <b>${escapeHtml(selectedFormat.title)}</b> — <b>${selectedFormat.price} ₽</b> за шт.\n` +
+        `${escapeHtml(DELIVERY_INFO_TEXT)}\n\n` +
+        "Сколько упаковок этого формата хотите добавить? Напишите число (например: <code>1</code> или <code>2</code>)."
+    );
+    return;
+  }
+
   const text =
     "Привет! Это бот бренда <b>«Хрустяша»</b> 🐾\n\n" +
     "Настоящая польза в каждом кусочке: 100% натуральное сушёное лёгкое говяжье " +
-    "для собак. Бережная сушка, честный состав, без соли, сахара и консервантов.\n\n" +
+    "для собак. Бережная сушка, честный состав, без соли, сахара и консервантов.\n" +
+    `${escapeHtml(DELIVERY_INFO_TEXT)}\n\n` +
     "Выберите, с чего начнём:";
 
   await sendMessage(chatId, text, { replyMarkup: mainMenuKb() });
@@ -58,36 +174,93 @@ async function handleWaitingQty(message, session) {
   const qty = Number(raw);
 
   if (!/^\d+$/.test(raw) || qty < 1 || qty > 100) {
-    await sendMessage(chatId, "Пожалуйста, введите количество упаковок числом от 1 до 100.");
+    await sendMessage(
+      chatId,
+      "Пожалуйста, введите количество упаковок числом от 1 до 100."
+    );
     return;
   }
 
-  const unitPrice = Number(session.data.unitPrice || 0);
-  const subtotal = qty * unitPrice;
+  const pending = session.data?.pendingFormat || {
+    title: session.data?.fmtTitle || "Формат",
+    unitPrice: Number(session.data?.unitPrice || 0),
+  };
 
-  await updateSessionData(chatId, userId, { qty, subtotal });
-  await updateSessionData(chatId, userId, {});
-  const updated = await getSession(chatId, userId);
+  const existingItems = Array.isArray(session.data?.items)
+    ? [...session.data.items]
+    : [];
+
+  const sameIndex = existingItems.findIndex(
+    (item) => item.title === pending.title
+  );
+  if (sameIndex >= 0) {
+    existingItems[sameIndex] = {
+      ...existingItems[sameIndex],
+      qty: existingItems[sameIndex].qty + qty,
+    };
+  } else {
+    existingItems.push({
+      title: pending.title,
+      unitPrice: Number(pending.unitPrice || 0),
+      qty,
+    });
+  }
+
+  const subtotal = calculateSubtotal(existingItems);
+  const fmtTitleSummary = formatItemsSummary(existingItems);
+  const updatedData = {
+    items: existingItems,
+    pendingFormat: null,
+    qty: existingItems.reduce((acc, i) => acc + i.qty, 0),
+    subtotal,
+    fmtTitle: fmtTitleSummary,
+  };
+
+  await updateSessionData(chatId, userId, updatedData);
+  await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, updatedData);
+
+  await sendCartStatus(chatId, existingItems);
+}
+
+export async function proceedToPromoStep(chatId, userId, sessionData) {
+  const items = Array.isArray(sessionData?.items) ? sessionData.items : [];
+  const subtotal =
+    items.length > 0 ? calculateSubtotal(items) : Number(sessionData?.subtotal || 0);
+  const fmtTitle =
+    items.length > 0 ? formatItemsSummary(items) : sessionData?.fmtTitle || "Не указано";
+  const totalQty =
+    items.length > 0
+      ? items.reduce((acc, i) => acc + Number(i.qty || 0), 0)
+      : Number(sessionData?.qty || 0);
+
+  const nextData = {
+    ...sessionData,
+    items,
+    qty: totalQty,
+    subtotal,
+    fmtTitle,
+  };
+
+  await setSession(chatId, userId, {
+    step: ORDER_STEPS.WAITING_PROMO,
+    data: nextData,
+  });
+  await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_PROMO, nextData);
+
   await sendMessage(
     chatId,
-    `Сумма за товар: <b>${subtotal} ₽</b> (${qty} шт. × ${unitPrice} ₽).\n\n` +
+    `Итого за товары (${escapeHtml(fmtTitle)}): <b>${subtotal} ₽</b>.\n` +
+      `${escapeHtml(DELIVERY_INFO_TEXT)}\n\n` +
       "Если у вас есть промокод — напишите его сейчас. Либо нажмите кнопку ниже:",
     { replyMarkup: promoKb() }
   );
-
-  // Переводим состояние на ожидание промокода
-  const { setSession } = await import("../services/sessionStore.js");
-  await setSession(chatId, userId, {
-    step: ORDER_STEPS.WAITING_PROMO,
-    data: updated.data,
-  });
 }
 
 async function handleWaitingPromo(message, session) {
   const chatId = message.chat.id;
   const userId = message.from?.id;
   const code = (message.text || "").trim().toUpperCase();
-  const subtotal = Number(session.data.subtotal || 0);
+  const subtotal = Number(session.data?.subtotal || 0);
 
   if (Object.prototype.hasOwnProperty.call(PROMO_CODES, code)) {
     const pct = PROMO_CODES[code];
@@ -101,11 +274,16 @@ async function handleWaitingPromo(message, session) {
       discountedSubtotal,
     };
 
-    const { setSession } = await import("../services/sessionStore.js");
     await setSession(chatId, userId, {
       step: ORDER_STEPS.WAITING_DELIVERY_TYPE,
       data: nextData,
     });
+    await touchAbandonedOrder(
+      chatId,
+      userId,
+      ORDER_STEPS.WAITING_DELIVERY_TYPE,
+      nextData
+    );
 
     await sendMessage(
       chatId,
@@ -114,6 +292,12 @@ async function handleWaitingPromo(message, session) {
     );
     await askDeliveryType(chatId, discountedSubtotal);
   } else {
+    await touchAbandonedOrder(
+      chatId,
+      userId,
+      ORDER_STEPS.WAITING_PROMO,
+      session.data || {}
+    );
     await sendMessage(
       chatId,
       "Такого промокода нет. Проверьте написание или нажмите «Продолжить без промокода»:",
@@ -132,11 +316,12 @@ async function handleWaitingDeliveryDetails(message, session) {
     return;
   }
 
-  const { setSession } = await import("../services/sessionStore.js");
+  const nextData = { ...(session.data || {}), deliveryDetails: details };
   await setSession(chatId, userId, {
     step: ORDER_STEPS.WAITING_CONTACT,
-    data: { ...session.data, deliveryDetails: details },
+    data: nextData,
   });
+  await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_CONTACT, nextData);
 
   await sendMessage(
     chatId,
@@ -156,6 +341,7 @@ async function handleWaitingContact(message, session) {
 
   const data = session.data || {};
   await clearSession(chatId, userId);
+  await clearAbandonedOrder(chatId, userId);
 
   const createdAt = formatMoscowDateTime(new Date());
   const tgUser = formatTgUser(message.from);
@@ -165,24 +351,31 @@ async function handleWaitingContact(message, session) {
     ? `${deliveryType} (${deliveryDetails})`
     : deliveryType;
   const promoDisplay = data.promoCode || "—";
-  const fmtTitle = data.fmtTitle || "Не указано";
+  const fmtTitle =
+    Array.isArray(data.items) && data.items.length
+      ? formatItemsSummary(data.items)
+      : data.fmtTitle || "Не указано";
   const qty = Number(data.qty || 0);
   const subtotal = Number(data.subtotal || 0);
   const discountRub = Number(data.discountRub || 0);
   const deliveryRub = Number(data.deliveryRub || 0);
   const totalRub = Number(data.totalRub || 0);
   const deliveryNote =
-    deliveryType === "Курьер по городу" ? "" : " (+ тариф доставки)";
+    deliveryRub === 0 && subtotal >= FREE_DELIVERY_THRESHOLD
+      ? " (доставка бесплатно)"
+      : " (стоимость доставки рассчитывается индивидуально)";
+
+  await scheduleRepeatOrderReminder(chatId, userId, { fmtTitle });
 
   const orderSummary =
     "<b>Новая заявка с бота «Хрустяша»</b>\n\n" +
     `• Дата и время: <b>${escapeHtml(createdAt)}</b>\n` +
-    `• Формат: <b>${escapeHtml(fmtTitle)}</b>\n` +
-    `• Количество: <b>${qty} шт.</b>\n` +
+    `• Состав заказа: <b>${escapeHtml(fmtTitle)}</b>\n` +
+    `• Всего упаковок: <b>${qty} шт.</b>\n` +
     `• Сумма за товар: <b>${subtotal} ₽</b>\n` +
     `• Промокод: <b>${escapeHtml(promoDisplay)}</b> (скидка ${discountRub} ₽)\n` +
-    `• Доставка: ${escapeHtml(deliveryFull)} — <b>${deliveryRub} ₽</b>\n` +
-    `• Итого: <b>${totalRub} ₽</b>${deliveryNote}\n` +
+    `• Доставка: ${escapeHtml(deliveryFull)}\n` +
+    `• Итого за товар: <b>${totalRub} ₽</b>${deliveryNote}\n` +
     `• Клиент: ${escapeHtml(contact)} (${escapeHtml(tgUser)})`;
 
   if (ADMIN_CHAT_ID) {
@@ -206,6 +399,65 @@ async function handleWaitingContact(message, session) {
   );
 }
 
+export async function handleCartCallback(callbackQuery) {
+  const data = callbackQuery?.data || "";
+  const chatId = callbackQuery?.message?.chat?.id;
+  const userId = callbackQuery?.from?.id;
+  if (!chatId || !userId) return false;
+
+  const session = await getSession(chatId, userId);
+
+  if (data === "cart_add_more") {
+    await touchAbandonedOrder(
+      chatId,
+      userId,
+      ORDER_STEPS.WAITING_QTY,
+      session.data || {}
+    );
+    await sendMessage(
+      chatId,
+      "Выберите формат, который хотите добавить к заказу:",
+      { replyMarkup: formatPickerKeyboard() }
+    );
+    return true;
+  }
+
+  if (data.startsWith("add_fmt_")) {
+    const fmtKey = data.replace("add_fmt_", "");
+    const fmt = FORMATS[fmtKey];
+    if (!fmt) return true;
+
+    const nextData = {
+      ...(session.data || {}),
+      pendingFormat: {
+        key: fmtKey,
+        title: fmt.title,
+        unitPrice: fmt.price,
+      },
+    };
+
+    await setSession(chatId, userId, {
+      step: ORDER_STEPS.WAITING_QTY,
+      data: nextData,
+    });
+    await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, nextData);
+
+    await sendMessage(
+      chatId,
+      `Выбрали <b>${escapeHtml(fmt.title)}</b> (${fmt.price} ₽ за шт.).\n` +
+        "Сколько упаковок этого формата добавить? Напишите число (например: <code>1</code> или <code>2</code>)."
+    );
+    return true;
+  }
+
+  if (data === "cart_checkout") {
+    await proceedToPromoStep(chatId, userId, session.data || {});
+    return true;
+  }
+
+  return false;
+}
+
 export async function handleMessage(message) {
   const chatId = message.chat?.id;
   const userId = message.from?.id;
@@ -214,7 +466,8 @@ export async function handleMessage(message) {
   if (!chatId) return;
 
   if (text === "/start" || text.startsWith("/start ")) {
-    await handleStart(chatId, userId);
+    const startParam = text.replace(/^\/start\s*/i, "").trim();
+    await handleStart(chatId, userId, startParam);
     return;
   }
 
