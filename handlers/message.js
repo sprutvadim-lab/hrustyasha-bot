@@ -6,10 +6,18 @@ import {
   ORDER_STEPS,
   PROMO_CODES,
 } from "../config.js";
-import { mainMenuKb, promoKb } from "../keyboards.js";
 import {
+  adminOrderStatusKb,
+  mainMenuKb,
+  orderConfirmKb,
+  promoKb,
+  qtyQuickKb,
+} from "../keyboards.js";
+import {
+  acquireActionLock,
   clearSession,
   getSession,
+  saveCustomerProfile,
   setSession,
   updateSessionData,
 } from "../services/sessionStore.js";
@@ -117,70 +125,7 @@ export async function sendCartStatus(chatId, items) {
   await sendMessage(chatId, text, { replyMarkup: cartActionKeyboard() });
 }
 
-async function handleStart(chatId, userId, startParam = "") {
-  await clearAbandonedOrder(chatId, userId);
-  await clearSession(chatId, userId);
-
-  const selectedFormat = resolveStartFormat(startParam);
-  if (selectedFormat) {
-    const startData = {
-      items: [],
-      pendingFormat: {
-        key: selectedFormat.key,
-        title: selectedFormat.title,
-        unitPrice: selectedFormat.price,
-      },
-      fmtTitle: selectedFormat.title,
-      unitPrice: selectedFormat.price,
-    };
-
-    await setSession(chatId, userId, {
-      step: ORDER_STEPS.WAITING_QTY,
-      data: startData,
-    });
-    await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, startData);
-
-    await sendMessage(
-      chatId,
-      "Привет! Это бот бренда <b>«Хрустяша»</b> 🐾\n\n" +
-        `Вы уже выбрали формат: <b>${escapeHtml(selectedFormat.title)}</b> — <b>${selectedFormat.price} ₽</b> за шт.\n` +
-        `${escapeHtml(DELIVERY_INFO_TEXT)}\n\n` +
-        "Сколько упаковок этого формата хотите добавить? Напишите число (например: <code>1</code> или <code>2</code>)."
-    );
-    return;
-  }
-
-  const text =
-    "Привет! Это бот бренда <b>«Хрустяша»</b> 🐾\n\n" +
-    "Настоящая польза в каждом кусочке: 100% натуральное сушёное лёгкое говяжье " +
-    "для собак. Бережная сушка, честный состав, без соли, сахара и консервантов.\n" +
-    `${escapeHtml(DELIVERY_INFO_TEXT)}\n\n` +
-    "Выберите, с чего начнём:";
-
-  await sendMessage(chatId, text, { replyMarkup: mainMenuKb() });
-}
-
-async function handleOrdersCommand(chatId) {
-  await sendMessage(
-    chatId,
-    "Заявки отправляются напрямую в чат администратора."
-  );
-}
-
-async function handleWaitingQty(message, session) {
-  const chatId = message.chat.id;
-  const userId = message.from?.id;
-  const raw = (message.text || "").trim();
-  const qty = Number(raw);
-
-  if (!/^\d+$/.test(raw) || qty < 1 || qty > 100) {
-    await sendMessage(
-      chatId,
-      "Пожалуйста, введите количество упаковок числом от 1 до 100."
-    );
-    return;
-  }
-
+export async function addFormatQuantityToSession(chatId, userId, session, qty) {
   const pending = session.data?.pendingFormat || {
     title: session.data?.fmtTitle || "Формат",
     unitPrice: Number(session.data?.unitPrice || 0),
@@ -218,8 +163,201 @@ async function handleWaitingQty(message, session) {
 
   await updateSessionData(chatId, userId, updatedData);
   await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, updatedData);
-
   await sendCartStatus(chatId, existingItems);
+}
+
+export async function sendOrderPreviewCard(chatId, data = {}) {
+  const fmtTitle =
+    Array.isArray(data.items) && data.items.length
+      ? formatItemsSummary(data.items)
+      : data.fmtTitle || "Не указано";
+  const subtotal = Number(data.subtotal || 0);
+  const discountRub = Number(data.discountRub || 0);
+  const promoDisplay = data.promoCode
+    ? `${data.promoCode} (−${discountRub} ₽)`
+    : "без промокода";
+  const deliveryType = data.deliveryType || "Не указано";
+  const deliveryDetails = data.deliveryDetails || "не указан";
+  const deliveryRub = Number(data.deliveryRub || 0);
+  const totalRub = Number(data.totalRub || 0);
+  const contact = data.contact || "не указан";
+
+  const deliveryCostLine =
+    deliveryType === "Курьер по городу"
+      ? deliveryRub === 0
+        ? "бесплатно (0 ₽)"
+        : `${deliveryRub} ₽`
+      : "по тарифам перевозчика";
+
+  const text =
+    "<b>Проверьте данные заказа перед отправкой:</b>\n\n" +
+    `• <b>Состав:</b> ${escapeHtml(fmtTitle)}\n` +
+    `• <b>Товары:</b> ${subtotal} ₽ (${escapeHtml(promoDisplay)})\n` +
+    `• <b>Доставка:</b> ${escapeHtml(deliveryType)} — ${deliveryCostLine}\n` +
+    `• <b>Адрес / ПВЗ:</b> ${escapeHtml(deliveryDetails)}\n` +
+    `• <b>Получатель:</b> ${escapeHtml(contact)}\n` +
+    `• <b>Итого:</b> <b>${totalRub} ₽</b>${deliveryType === "Курьер по городу" ? "" : " + тариф доставки"}\n\n` +
+    "Всё верно? Нажмите <b>«Подтвердить заказ»</b> или отредактируйте нужный блок:";
+
+  await sendMessage(chatId, text, { replyMarkup: orderConfirmKb() });
+}
+
+export async function finalizeAndSubmitOrder(chatId, userId, fromUser, data = {}) {
+  const fmtTitle =
+    Array.isArray(data.items) && data.items.length
+      ? formatItemsSummary(data.items)
+      : data.fmtTitle || "Не указано";
+  const qty = Number(data.qty || 0);
+
+  if (!qty || fmtTitle === "Не указано") {
+    await sendMessage(
+      chatId,
+      "Этот заказ уже отправлен или корзина пуста. Выберите формат в меню:",
+      { replyMarkup: mainMenuKb() }
+    );
+    return;
+  }
+
+  // Защита от повторной отправки при случайном двойном клике
+  const lockOk = await acquireActionLock(`submit_order:${chatId}:${userId}`, 25);
+  if (!lockOk) {
+    return;
+  }
+
+  await clearSession(chatId, userId);
+  await clearAbandonedOrder(chatId, userId);
+
+  const createdAt = formatMoscowDateTime(new Date());
+  const tgUser = formatTgUser(fromUser);
+  const deliveryType = data.deliveryType || "Не указано";
+  const deliveryDetails = data.deliveryDetails || "";
+  const deliveryFull = deliveryDetails
+    ? `${deliveryType} (${deliveryDetails})`
+    : deliveryType;
+  const promoDisplay = data.promoCode || "—";
+  const subtotal = Number(data.subtotal || 0);
+  const discountRub = Number(data.discountRub || 0);
+  const deliveryRub = Number(data.deliveryRub || 0);
+  const totalRub = Number(data.totalRub || 0);
+  const contact = data.contact || "Не указан";
+
+  const deliveryNote =
+    deliveryType === "Курьер по городу"
+      ? deliveryRub === 0
+        ? " (доставка бесплатно)"
+        : ` (включая курьера ${deliveryRub} ₽)`
+      : " (стоимость доставки рассчитывается индивидуально)";
+
+  // Сохраняем данные клиента в Redis для повторных заказов
+  await saveCustomerProfile(userId, {
+    deliveryType,
+    deliveryDetails,
+    contact,
+  });
+
+  await scheduleRepeatOrderReminder(chatId, userId, { fmtTitle });
+
+  const orderSummary =
+    "<b>Новая заявка с бота «Хрустяша»</b>\n\n" +
+    `• Дата и время: <b>${escapeHtml(createdAt)}</b>\n` +
+    `• Состав заказа: <b>${escapeHtml(fmtTitle)}</b>\n` +
+    `• Всего упаковок: <b>${qty} шт.</b>\n` +
+    `• Сумма за товар: <b>${subtotal} ₽</b>\n` +
+    `• Промокод: <b>${escapeHtml(promoDisplay)}</b> (скидка ${discountRub} ₽)\n` +
+    `• Доставка: ${escapeHtml(deliveryFull)}\n` +
+    `• Итого: <b>${totalRub} ₽</b>${deliveryNote}\n` +
+    `• Клиент: ${escapeHtml(contact)} (${escapeHtml(tgUser)})`;
+
+  if (ADMIN_CHAT_ID) {
+    try {
+      await sendMessage(ADMIN_CHAT_ID, orderSummary, {
+        replyMarkup: adminOrderStatusKb(""),
+      });
+    } catch (err) {
+      console.error("Ошибка при отправке заказа в админ-чат:", err);
+    }
+  } else {
+    console.warn("ADMIN_CHAT_ID не задан — заявка не отправлена в админ-чат.");
+  }
+
+  await sendMessage(
+    chatId,
+    "Спасибо! Заявка записана и передана — мы свяжемся с вами для подтверждения заказа.\n\n" +
+      `Если нужно написать напрямую: ${escapeHtml(ADMIN_TG_URL)}`,
+    {
+      replyMarkup: mainMenuKb(),
+      disableWebPagePreview: true,
+    }
+  );
+}
+
+async function handleStart(chatId, userId, startParam = "") {
+  await clearAbandonedOrder(chatId, userId);
+  await clearSession(chatId, userId);
+
+  const selectedFormat = resolveStartFormat(startParam);
+  if (selectedFormat) {
+    const startData = {
+      items: [],
+      pendingFormat: {
+        key: selectedFormat.key,
+        title: selectedFormat.title,
+        unitPrice: selectedFormat.price,
+      },
+      fmtTitle: selectedFormat.title,
+      unitPrice: selectedFormat.price,
+    };
+
+    await setSession(chatId, userId, {
+      step: ORDER_STEPS.WAITING_QTY,
+      data: startData,
+    });
+    await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_QTY, startData);
+
+    await sendMessage(
+      chatId,
+      "Привет! Это бот бренда <b>«Хрустяша»</b> 🐾\n\n" +
+        `Вы уже выбрали формат: <b>${escapeHtml(selectedFormat.title)}</b> — <b>${selectedFormat.price} ₽</b> за шт.\n` +
+        `${escapeHtml(DELIVERY_INFO_TEXT)}\n\n` +
+        "Выберите количество ниже или напишите своё число (от 1 до 100):",
+      { replyMarkup: qtyQuickKb() }
+    );
+    return;
+  }
+
+  const text =
+    "Привет! Это бот бренда <b>«Хрустяша»</b> 🐾\n\n" +
+    "Настоящая польза в каждом кусочке: 100% натуральное сушёное лёгкое говяжье " +
+    "для собак. Бережная сушка, честный состав, без соли, сахара и консервантов.\n" +
+    `${escapeHtml(DELIVERY_INFO_TEXT)}\n\n` +
+    "Выберите, с чего начнём:";
+
+  await sendMessage(chatId, text, { replyMarkup: mainMenuKb() });
+}
+
+async function handleOrdersCommand(chatId) {
+  await sendMessage(
+    chatId,
+    "Заявки отправляются напрямую в чат администратора."
+  );
+}
+
+async function handleWaitingQty(message, session) {
+  const chatId = message.chat.id;
+  const userId = message.from?.id;
+  const raw = (message.text || "").trim();
+  const qty = Number(raw);
+
+  if (!/^\d+$/.test(raw) || qty < 1 || qty > 100) {
+    await sendMessage(
+      chatId,
+      "Выберите количество кнопкой ниже или введите число от 1 до 100:",
+      { replyMarkup: qtyQuickKb() }
+    );
+    return;
+  }
+
+  await addFormatQuantityToSession(chatId, userId, session, qty);
 }
 
 export async function proceedToPromoStep(chatId, userId, sessionData) {
@@ -339,64 +477,18 @@ async function handleWaitingContact(message, session) {
     return;
   }
 
-  const data = session.data || {};
-  await clearSession(chatId, userId);
-  await clearAbandonedOrder(chatId, userId);
+  const nextData = {
+    ...(session.data || {}),
+    contact,
+  };
 
-  const createdAt = formatMoscowDateTime(new Date());
-  const tgUser = formatTgUser(message.from);
-  const deliveryType = data.deliveryType || "Не указано";
-  const deliveryDetails = data.deliveryDetails || "";
-  const deliveryFull = deliveryDetails
-    ? `${deliveryType} (${deliveryDetails})`
-    : deliveryType;
-  const promoDisplay = data.promoCode || "—";
-  const fmtTitle =
-    Array.isArray(data.items) && data.items.length
-      ? formatItemsSummary(data.items)
-      : data.fmtTitle || "Не указано";
-  const qty = Number(data.qty || 0);
-  const subtotal = Number(data.subtotal || 0);
-  const discountRub = Number(data.discountRub || 0);
-  const deliveryRub = Number(data.deliveryRub || 0);
-  const totalRub = Number(data.totalRub || 0);
-  const deliveryNote =
-    deliveryRub === 0 && subtotal >= FREE_DELIVERY_THRESHOLD
-      ? " (доставка бесплатно)"
-      : " (стоимость доставки рассчитывается индивидуально)";
+  await setSession(chatId, userId, {
+    step: ORDER_STEPS.WAITING_CONFIRM,
+    data: nextData,
+  });
+  await touchAbandonedOrder(chatId, userId, ORDER_STEPS.WAITING_CONFIRM, nextData);
 
-  await scheduleRepeatOrderReminder(chatId, userId, { fmtTitle });
-
-  const orderSummary =
-    "<b>Новая заявка с бота «Хрустяша»</b>\n\n" +
-    `• Дата и время: <b>${escapeHtml(createdAt)}</b>\n` +
-    `• Состав заказа: <b>${escapeHtml(fmtTitle)}</b>\n` +
-    `• Всего упаковок: <b>${qty} шт.</b>\n` +
-    `• Сумма за товар: <b>${subtotal} ₽</b>\n` +
-    `• Промокод: <b>${escapeHtml(promoDisplay)}</b> (скидка ${discountRub} ₽)\n` +
-    `• Доставка: ${escapeHtml(deliveryFull)}\n` +
-    `• Итого за товар: <b>${totalRub} ₽</b>${deliveryNote}\n` +
-    `• Клиент: ${escapeHtml(contact)} (${escapeHtml(tgUser)})`;
-
-  if (ADMIN_CHAT_ID) {
-    try {
-      await sendMessage(ADMIN_CHAT_ID, orderSummary);
-    } catch (err) {
-      console.error("Ошибка при отправке заказа в админ-чат:", err);
-    }
-  } else {
-    console.warn("ADMIN_CHAT_ID не задан — заявка не отправлена в админ-чат.");
-  }
-
-  await sendMessage(
-    chatId,
-    "Спасибо! Заявка записана и передана — мы свяжемся с вами для подтверждения заказа.\n\n" +
-      `Если нужно написать напрямую: ${escapeHtml(ADMIN_TG_URL)}`,
-    {
-      replyMarkup: mainMenuKb(),
-      disableWebPagePreview: true,
-    }
-  );
+  await sendOrderPreviewCard(chatId, nextData);
 }
 
 export async function handleCartCallback(callbackQuery) {
@@ -445,7 +537,8 @@ export async function handleCartCallback(callbackQuery) {
     await sendMessage(
       chatId,
       `Выбрали <b>${escapeHtml(fmt.title)}</b> (${fmt.price} ₽ за шт.).\n` +
-        "Сколько упаковок этого формата добавить? Напишите число (например: <code>1</code> или <code>2</code>)."
+        "Выберите количество ниже или напишите своё число (от 1 до 100):",
+      { replyMarkup: qtyQuickKb() }
     );
     return true;
   }
@@ -490,6 +583,13 @@ export async function handleMessage(message) {
       break;
     case ORDER_STEPS.WAITING_CONTACT:
       await handleWaitingContact(message, session);
+      break;
+    case ORDER_STEPS.WAITING_CONFIRM:
+      await sendMessage(
+        chatId,
+        "Нажмите кнопку <b>«✅ Подтвердить заказ»</b> под карточкой выше или выберите, что хотите изменить:",
+        { replyMarkup: orderConfirmKb() }
+      );
       break;
     default:
       await sendMessage(
