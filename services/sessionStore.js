@@ -1,12 +1,16 @@
 /**
- * Хранилище состояний пользователей и напоминаний на базе Upstash Redis.
- * Использует единый ключ `${chatId}:${userId ?? chatId}`.
+ * Хранилище состояний пользователей, профилей клиентов, блокировок от дублей
+ * и напоминаний на базе Upstash Redis (с fallback в оперативную память).
  */
 const memoryStore = new Map();
 const reminderStore = new Map();
+const profileStore = new Map();
+const lockStore = new Map();
 
 const SESSION_PREFIX = "hrustyasha:session:";
 const REMINDER_PREFIX = "hrustyasha:reminder:";
+const PROFILE_PREFIX = "hrustyasha:customer:";
+const LOCK_PREFIX = "hrustyasha:lock:";
 
 function getRedisConfig() {
   const url = (process.env.UPSTASH_REDIS_REST_URL || "").replace(/\/+$/, "");
@@ -44,6 +48,81 @@ function makeKey(chatId, userId) {
   return `${chatId}:${userId ?? chatId}`;
 }
 
+export async function acquireActionLock(lockName, ttlSeconds = 30) {
+  const fullKey = `${LOCK_PREFIX}${lockName}`;
+  const cfg = getRedisConfig();
+
+  if (cfg) {
+    try {
+      const res = await redisCommand([
+        "SET",
+        fullKey,
+        String(Date.now()),
+        "EX",
+        ttlSeconds,
+        "NX",
+      ]);
+      return res === "OK";
+    } catch (err) {
+      console.error("Ошибка блокировки в Redis:", err);
+    }
+  }
+
+  const now = Date.now();
+  const expiresAt = lockStore.get(fullKey) || 0;
+  if (expiresAt > now) return false;
+  lockStore.set(fullKey, now + ttlSeconds * 1000);
+  return true;
+}
+
+export async function getCustomerProfile(userId) {
+  if (!userId) return null;
+  const key = `${PROFILE_PREFIX}${userId}`;
+  const cfg = getRedisConfig();
+
+  if (cfg) {
+    try {
+      const raw = await redisCommand(["GET", key]);
+      if (!raw) return null;
+      return typeof raw === "string" ? JSON.parse(raw) : raw;
+    } catch (err) {
+      console.error("Ошибка чтения профиля клиента из Redis:", err);
+    }
+  }
+
+  return profileStore.get(String(userId)) || null;
+}
+
+export async function saveCustomerProfile(userId, profile) {
+  if (!userId || !profile) return;
+  const key = `${PROFILE_PREFIX}${userId}`;
+  const payload = {
+    deliveryType: profile.deliveryType || "",
+    deliveryDetails: profile.deliveryDetails || "",
+    contact: profile.contact || "",
+    updatedAt: Date.now(),
+  };
+  const cfg = getRedisConfig();
+
+  if (cfg) {
+    try {
+      // Храним профиль клиента 180 дней
+      await redisCommand([
+        "SET",
+        key,
+        JSON.stringify(payload),
+        "EX",
+        15552000,
+      ]);
+      return;
+    } catch (err) {
+      console.error("Ошибка записи профиля клиента в Redis:", err);
+    }
+  }
+
+  profileStore.set(String(userId), payload);
+}
+
 export async function getSession(chatId, userId) {
   const key = makeKey(chatId, userId);
   const cfg = getRedisConfig();
@@ -78,7 +157,6 @@ export async function setSession(chatId, userId, nextSession) {
 
   if (cfg) {
     try {
-      // Храним сессию 7 дней (604800 сек)
       await redisCommand([
         "SET",
         `${SESSION_PREFIX}${key}`,
@@ -156,7 +234,6 @@ export async function setReminderRecord(chatId, userId, patch) {
 
   if (cfg) {
     try {
-      // Храним запись напоминания 60 дней (5184000 сек)
       await redisCommand([
         "SET",
         `${REMINDER_PREFIX}${key}`,
