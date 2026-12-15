@@ -3,7 +3,7 @@ export const ADMIN_CHAT_ID = process.env.ADMIN_CHAT_ID || "";
 export const WEBHOOK_SECRET = process.env.WEBHOOK_SECRET || "";
 
 export const CITY_DELIVERY_PRICE = 300;
-export const FREE_DELIVERY_FROM = 2000;
+export const FREE_DELIVERY_FROM = 2500;
 
 export const PROMO_CODES = {
   ХРУСТИМ: 10,
@@ -49,4 +49,5 @@ export const ORDER_STEPS = {
   WAITING_DELIVERY_TYPE: "waiting_delivery_type",
   WAITING_DELIVERY_DETAILS: "waiting_delivery_details",
   WAITING_CONTACT: "waiting_contact",
+  WAITING_CONFIRM: "waiting_confirm",
 };

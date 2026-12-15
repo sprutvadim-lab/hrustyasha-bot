@@ -34,6 +34,20 @@ export function formatsKb() {
   };
 }
 
+export function qtyQuickKb() {
+  return {
+    inline_keyboard: [
+      [
+        { text: "1 шт.", callback_data: "qty_1" },
+        { text: "2 шт.", callback_data: "qty_2" },
+        { text: "3 шт.", callback_data: "qty_3" },
+        { text: "5 шт.", callback_data: "qty_5" },
+      ],
+      [{ text: "⬅️ Выбрать другой формат", callback_data: "menu_formats" }],
+    ],
+  };
+}
+
 export function promoKb() {
   return {
     inline_keyboard: [
@@ -55,6 +69,51 @@ export function deliveryTypeKb() {
       [{ text: "СДЭК (по тарифам перевозчика)", callback_data: "del_cdek" }],
       [{ text: "Почта России (по тарифам перевозчика)", callback_data: "del_post" }],
       [{ text: "⬅️ В главное меню", callback_data: "back_main" }],
+    ],
+  };
+}
+
+export function savedProfileKb() {
+  return {
+    inline_keyboard: [
+      [{ text: "⚡ Использовать прошлые данные", callback_data: "use_saved_profile" }],
+      [{ text: "⬅️ В главное меню", callback_data: "back_main" }],
+    ],
+  };
+}
+
+export function orderConfirmKb() {
+  return {
+    inline_keyboard: [
+      [{ text: "✅ Подтвердить заказ", callback_data: "order_confirm" }],
+      [
+        { text: "✏️ Изменить состав", callback_data: "order_edit_items" },
+        { text: "🚚 Изменить доставку", callback_data: "order_edit_delivery" },
+      ],
+      [{ text: "❌ Отменить", callback_data: "back_main" }],
+    ],
+  };
+}
+
+export function adminOrderStatusKb(currentStatus = "") {
+  return {
+    inline_keyboard: [
+      [
+        {
+          text: currentStatus === "work" ? "• 🛠 В работе" : "🛠 Взял в работу",
+          callback_data: "adm_status_work",
+        },
+        {
+          text: currentStatus === "sent" ? "• 📦 Отправлено" : "📦 Отправлено",
+          callback_data: "adm_status_sent",
+        },
+      ],
+      [
+        {
+          text: currentStatus === "done" ? "• ✅ Закрыто" : "✅ Закрыто",
+          callback_data: "adm_status_done",
+        },
+      ],
     ],
   };
 }
